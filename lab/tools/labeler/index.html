@@ -26,6 +26,8 @@ main{padding:12px max(3vw,14px) 24px;max-width:1700px;margin:0 auto}
 .stage{position:relative;background:#000;border-radius:6px;overflow:hidden;cursor:crosshair;user-select:none}
 .stage img{display:block;width:100%;height:auto}
 .mark{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border:2px solid var(--ball);border-radius:50%;pointer-events:none;box-shadow:0 0 0 2px rgba(0,0,0,.6)}
+.mark.pred{border-style:dashed;border-color:#ff9a3c}
+.mark.pred::after{background:#ff9a3c}
 .mark::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:var(--ball);border-radius:50%}
 #loupe{position:absolute;right:10px;top:10px;width:220px;height:220px;border:2px solid var(--line);border-radius:6px;background:#000;pointer-events:none;display:none}
 .state{position:absolute;left:10px;top:10px;background:rgba(0,0,0,.65);color:#fff;padding:4px 10px;border-radius:4px;font-size:14px}
@@ -45,10 +47,12 @@ kbd{font:12px Inter,sans-serif;border:1px solid currentColor;border-radius:3px;p
   <div class="prog"><span id="count">carregando…</span><div class="bar"><i id="fill"></i></div></div>
 </header>
 <main>
+  <p class="help" id="predhelp" hidden>O círculo laranja tracejado é o palpite do modelo. Se estiver certo (ou se ele não marcou nada e não há bola), aperte Enter ou "Confirmar palpite". Se estiver errado, clique na bola certa ou use N.</p>
   <p class="help">Clique no centro da bola. Se ela estiver borrada, clique no meio do rastro. Se não houver bola em jogo visível, use "Sem bola". Cada marcação é salva na hora e você pode parar e voltar quando quiser.</p>
   <div class="stage" id="stage">
     <img id="img" alt="Frame do vídeo">
     <div class="mark" id="mark" hidden></div>
+    <div class="mark pred" id="pmark" hidden></div>
     <canvas id="loupe" width="220" height="220"></canvas>
     <div class="state" id="state"></div>
   </div>
@@ -57,6 +61,7 @@ kbd{font:12px Inter,sans-serif;border:1px solid currentColor;border-radius:3px;p
     <button id="none">Sem bola<kbd>N</kbd></button>
     <button id="unsure">Não tenho certeza<kbd>U</kbd></button>
     <button id="clear">Apagar marcação<kbd>Z</kbd></button>
+    <button id="accept" hidden>Confirmar palpite<kbd>Enter</kbd></button>
     <span class="sp"></span>
     <span id="msg"></span>
     <button id="todo">Próximo sem marcação</button>
@@ -66,8 +71,9 @@ kbd{font:12px Inter,sans-serif;border:1px solid currentColor;border-radius:3px;p
 <script>
 {
 const $ = id => document.getElementById(id);
-const img = $("img"), stage = $("stage"), mark = $("mark"), loupe = $("loupe"), lctx = loupe.getContext("2d");
+const img = $("img"), stage = $("stage"), mark = $("mark"), pmark = $("pmark"), loupe = $("loupe"), lctx = loupe.getContext("2d");
 let frames = [], idx = 0, labels = {}, db = null, coll = null, busy = false;
+const PRED_THR = 0.3;
 const LABELS = { ball: "Bola marcada", none: "Sem bola", unsure: "Não tenho certeza" };
 
 function msg(t) { $("msg").textContent = t; }
@@ -87,7 +93,11 @@ function render() {
     mark.hidden = false;
     mark.style.left = (l.x * 100) + "%"; mark.style.top = (l.y * 100) + "%";
   } else mark.hidden = true;
-  $("state").textContent = l ? LABELS[l.state] : "Sem marcação";
+  const pr = f.pred;
+  if (pr && !l && pr.conf >= PRED_THR) {
+    pmark.hidden = false; pmark.style.left = (pr.x * 100) + "%"; pmark.style.top = (pr.y * 100) + "%";
+  } else pmark.hidden = true;
+  $("state").textContent = l ? LABELS[l.state] : (pr ? (pr.conf >= PRED_THR ? "Palpite: bola" : "Palpite: sem bola") : "Sem marcação");
   progress();
   const n = frames[idx + 1];
   if (n) { const p = new Image(); p.src = "frames/" + encodeURIComponent(n.id) + ".jpg"; }
@@ -147,6 +157,15 @@ function call(state) {
   save(f.id, { state, video: f.video, frame: f.frame, at: Date.now() });
   setTimeout(() => go(1), 120);
 }
+function accept() {
+  const f = frames[idx]; if (!f || !f.pred) return;
+  const pr = f.pred;
+  if (pr.conf >= PRED_THR) {
+    save(f.id, { state: "ball", x: pr.x, y: pr.y, video: f.video, frame: f.frame, at: Date.now(), from: "pred" });
+    setTimeout(() => go(1), 120);
+  } else call("none");
+}
+$("accept").onclick = accept;
 $("none").onclick = () => call("none");
 $("unsure").onclick = () => call("unsure");
 $("clear").onclick = () => { const f = frames[idx]; if (f) save(f.id, null); };
@@ -158,7 +177,7 @@ document.addEventListener("keydown", e => {
   const k = e.key.toLowerCase();
   if (k === "arrowright") go(1); else if (k === "arrowleft") go(-1);
   else if (k === "n") call("none"); else if (k === "u") call("unsure");
-  else if (k === "z") $("clear").click(); else return;
+  else if (k === "z") $("clear").click(); else if (k === "enter") accept(); else return;
   e.preventDefault();
 });
 
@@ -166,6 +185,7 @@ document.addEventListener("keydown", e => {
   try {
     const r = await fetch("manifest.json");
     frames = (await r.json()).frames;
+    if (frames.some(f => f.pred)) { $("predhelp").hidden = false; $("accept").hidden = false; }
   } catch (e) { $("count").textContent = "Não consegui carregar a lista de frames."; return; }
   render();
   const timer = setTimeout(() => msg("O banco de marcações não respondeu. Recarregue a página."), 10000);
