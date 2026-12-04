@@ -3,3 +3,4 @@ out/
 data/raw/
 data/*.mp4
 __pycache__/
+*.pt

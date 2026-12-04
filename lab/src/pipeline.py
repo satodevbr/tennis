@@ -19,7 +19,8 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(__file__))
 from audio import detect_hits, load_audio  # noqa: E402
 from ball import BallDetector, BallTracker  # noqa: E402
-from court import detect_court, draw_court  # noqa: E402
+from court import detect_court, draw_court, fit_score  # noqa: E402
+from movement import movement_stats  # noqa: E402
 from players import PoseEstimator, assign_players, wrist_above_head  # noqa: E402
 from rallies import segment  # noqa: E402
 
@@ -103,7 +104,7 @@ def cut_rallies(path, rallies, out_path, width):
     os.rmdir(tmp)
 
 
-def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=False, full_scan=False, start=0.0):
+def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=False, full_scan=False, start=0.0, no_ball=False):
     os.makedirs(out_dir, exist_ok=True)
     T = {}
     t0 = time.time()
@@ -136,6 +137,8 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
         windows = [(start, duration)]
     T["windows_seconds"] = sum(e - s for s, e in windows)
 
+    court_ref = fit_score(court_img, court)
+    court_changes = []
     pose = PoseEstimator()
     det = BallDetector(width)
     trk = BallTracker(width, fps)
@@ -156,6 +159,13 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
             if fr is None:
                 break
             i = f0 + k
+            if k % int(round(2 * fps)) == 0:          # every 2 s: did the camera move?
+                sc_now = fit_score(fr, court)
+                if sc_now < 0.6 * court_ref:
+                    nf = detect_court(fr)
+                    if nf is not None and nf.score > sc_now:
+                        court, court_ref = nf, nf.score
+                        court_changes.append(round(i / fps, 2))
             if k % pose_stride == 0:
                 t = time.time()
                 kps, sc = pose(fr)
@@ -167,7 +177,7 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
                 last_boxes = [o.bbox + np.array([-15, -15, 15, 15]) for o in obs.values()]
                 t_pose += time.time() - t
             buf.append(fr)
-            if len(buf) == 3:
+            if len(buf) == 3 and not no_ball:
                 t = time.time()
                 cands = det.detect_candidates(i - 1, buf[0], buf[1], buf[2], exclude_boxes=last_boxes)
                 trk.update(i - 1, cands)
@@ -209,20 +219,26 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
         last = ts
     rallies = segment(hit_t, ball_active, fps, duration, se)
 
-    # 4. movement stats per court side
-    move = {}
-    for side, lst in players.items():
-        xy = np.array([o.court_xy for o in lst])
-        fr_idx = np.array([o.frame for o in lst])
-        in_rally = np.zeros(len(lst), bool)
+    # 4. movement stats per court side (players swap sides between games;
+    #    identity by appearance comes later)
+    def in_play(fr_idx):
+        m = np.zeros(len(fr_idx), bool)
         for r in rallies:
-            in_rally |= (fr_idx / fps >= r.start) & (fr_idx / fps <= r.end)
-        d = np.linalg.norm(np.diff(xy, axis=0), axis=1)
-        d[d > 1.5 * pose_stride * 10 / fps] = 0          # drop id switches (>10 m/s)
-        move[side] = dict(samples=len(lst),
-                          distance_m_total=float(d.sum()),
-                          distance_m_in_rallies=float(d[in_rally[1:]].sum()),
-                          mean_court_xy=xy.mean(0).round(2).tolist() if len(xy) else None)
+            m |= (fr_idx / fps >= r.start) & (fr_idx / fps <= r.end)
+        return m
+    move = {}
+    tracks_out = {}
+    for side, lst in players.items():
+        fidx = np.array([o.frame for o in lst])
+        xy = np.array([o.court_xy for o in lst])
+        move[side] = movement_stats(fidx, xy, fps, in_play)
+        tracks_out[side] = dict(frames=fidx.tolist(), xy=xy.round(3).tolist(),
+                                kps=[o.kps.round(1).tolist() for o in lst],
+                                conf=[o.conf.round(2).tolist() for o in lst])
+    with open(os.path.join(out_dir, "movement.json"), "w") as f:
+        json.dump(move, f)
+    with open(os.path.join(out_dir, "players.json"), "w") as f:
+        json.dump(dict(fps=fps, tracks=tracks_out), f)
 
     # 5. cut video with only points (stream copy is instant but keyframe-aligned;
     #    re-encode at analysis resolution for exact cuts in the PoC)
@@ -241,7 +257,8 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
         rallies=[dict(start=round(r.start, 2), end=round(r.end, 2), hits=len(r.hits),
                       serve_side=r.serve_side) for r in rallies],
         points_time_s=round(sum(r.duration for r in rallies), 1),
-        movement=move,
+        movement={k: {kk: vv for kk, vv in v.items() if kk != "heatmap"} for k, v in move.items()},
+        court_changes_s=court_changes,
         timing_s={k: round(v, 2) for k, v in T.items()},
         speed_x_realtime=round(T["total"] / max(duration - start, 1e-6), 2),
     )
@@ -259,7 +276,8 @@ if __name__ == "__main__":
     ap.add_argument("--max-seconds", type=float)
     ap.add_argument("--debug-video", action="store_true")
     ap.add_argument("--start", type=float, default=0.0)
+    ap.add_argument("--no-ball", action="store_true")
     ap.add_argument("--full-scan", action="store_true", help="skip audio triage")
     a = ap.parse_args()
-    r = run(a.video, a.out, a.width, a.pose_stride, a.max_seconds, a.debug_video, a.full_scan, a.start)
+    r = run(a.video, a.out, a.width, a.pose_stride, a.max_seconds, a.debug_video, a.full_scan, a.start, a.no_ball)
     print(json.dumps({k: r[k] for k in ("rallies", "points_time_s", "movement", "timing_s", "speed_x_realtime")}, indent=1))

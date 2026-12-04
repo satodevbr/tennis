@@ -290,3 +290,12 @@ def draw_court(bgr: np.ndarray, fit: CourtFit, color=(0, 0, 255)) -> np.ndarray:
     net = fit.to_image(np.array([[-0.9, NET_Y], [W + 0.9, NET_Y]]))
     cv2.line(out, tuple(net[0].astype(int)), tuple(net[1].astype(int)), (0, 255, 255), t, cv2.LINE_AA)
     return out
+
+
+def fit_score(bgr: np.ndarray, fit: CourtFit, work_width: int = 960) -> float:
+    """How well an existing court fit still matches this frame (camera moved?)."""
+    scale = work_width / bgr.shape[1]
+    img = cv2.resize(bgr, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    dist = cv2.distanceTransform(255 - line_mask(img), cv2.DIST_L2, 3)
+    S = np.diag([scale, scale, 1.0])
+    return _score(S @ fit.H, dist, dist.shape)

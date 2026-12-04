@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Marcar a bola</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Outfit:wght@500;600&family=Inter:wght@400;500&display=swap" rel="stylesheet">
+<style>
+/* VOICE: a quiet work tool, one task at a time, fast hands on the keyboard.
+   IDEA: a line judge's chair: the frame is the court, you call where the ball is.
+   PICTURE: the frame itself, as large as the screen allows, with a zoom loupe.
+   COLOUR and TYPE: hard-court blue field, white lines, optic-yellow accent for the mark; Outfit + Inter.
+   LAYOUT: slim top bar with progress, frame below, call buttons in one row under it. */
+:root{color-scheme:light dark;--bg:light-dark(#eef3f8,#0b1726);--ink:light-dark(#10223a,#e8eef6);--court:#2f5d8a;--line:#ffffff;--ball:#d8f03a;--muted:light-dark(#4b5d73,#9fb0c4);--card:light-dark(#ffffff,#13243a)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 Inter,system-ui,sans-serif;overflow-x:clip}
+header{background:var(--court);color:#fff;padding:12px max(3vw,14px);display:flex;flex-wrap:wrap;gap:8px 20px;align-items:center}
+h1{font:600 22px/1.1 Outfit,sans-serif;margin:0}
+.prog{flex:1 1 220px;display:flex;align-items:center;gap:10px;font-size:14px}
+.bar{flex:1;height:8px;background:rgba(255,255,255,.25);border-radius:4px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--ball);width:0}
+main{padding:12px max(3vw,14px) 24px;max-width:1700px;margin:0 auto}
+.help{color:var(--muted);font-size:14px;margin:0 0 10px}
+.stage{position:relative;background:#000;border-radius:6px;overflow:hidden;cursor:crosshair;user-select:none}
+.stage img{display:block;width:100%;height:auto}
+.mark{position:absolute;width:26px;height:26px;margin:-13px 0 0 -13px;border:2px solid var(--ball);border-radius:50%;pointer-events:none;box-shadow:0 0 0 2px rgba(0,0,0,.6)}
+.mark::after{content:"";position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:var(--ball);border-radius:50%}
+#loupe{position:absolute;right:10px;top:10px;width:220px;height:220px;border:2px solid var(--line);border-radius:6px;background:#000;pointer-events:none;display:none}
+.state{position:absolute;left:10px;top:10px;background:rgba(0,0,0,.65);color:#fff;padding:4px 10px;border-radius:4px;font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+button{font:500 15px Inter,sans-serif;min-height:44px;padding:0 16px;border-radius:6px;border:1px solid light-dark(#c4d1df,#2c4260);background:var(--card);color:var(--ink);cursor:pointer}
+button:focus-visible{outline:3px solid var(--ball);outline-offset:2px}
+button.pri{background:var(--court);color:#fff;border-color:var(--court)}
+kbd{font:12px Inter,sans-serif;border:1px solid currentColor;border-radius:3px;padding:0 4px;margin-left:6px;opacity:.7}
+.sp{flex:1}
+#msg{font-size:14px;color:var(--muted)}
+@media(max-width:600px){#loupe{width:140px;height:140px}h1{font-size:19px}kbd{display:none}}
+</style>
+</head>
+<body>
+<header>
+  <h1>Marcar a bola</h1>
+  <div class="prog"><span id="count">carregando…</span><div class="bar"><i id="fill"></i></div></div>
+</header>
+<main>
+  <p class="help">Clique no centro da bola. Se ela estiver borrada, clique no meio do rastro. Se não houver bola em jogo visível, use "Sem bola". Cada marcação é salva na hora e você pode parar e voltar quando quiser.</p>
+  <div class="stage" id="stage">
+    <img id="img" alt="Frame do vídeo">
+    <div class="mark" id="mark" hidden></div>
+    <canvas id="loupe" width="220" height="220"></canvas>
+    <div class="state" id="state"></div>
+  </div>
+  <div class="row">
+    <button id="prev">Anterior<kbd>←</kbd></button>
+    <button id="none">Sem bola<kbd>N</kbd></button>
+    <button id="unsure">Não tenho certeza<kbd>U</kbd></button>
+    <button id="clear">Apagar marcação<kbd>Z</kbd></button>
+    <span class="sp"></span>
+    <span id="msg"></span>
+    <button id="todo">Próximo sem marcação</button>
+    <button id="next" class="pri">Próximo<kbd>→</kbd></button>
+  </div>
+</main>
+<script>
+{
+const $ = id => document.getElementById(id);
+const img = $("img"), stage = $("stage"), mark = $("mark"), loupe = $("loupe"), lctx = loupe.getContext("2d");
+let frames = [], idx = 0, labels = {}, db = null, coll = null, busy = false;
+const LABELS = { ball: "Bola marcada", none: "Sem bola", unsure: "Não tenho certeza" };
+
+function msg(t) { $("msg").textContent = t; }
+
+function progress() {
+  const done = frames.filter(f => labels[f.id]).length;
+  $("count").textContent = `${done} de ${frames.length} marcados · frame ${idx + 1}`;
+  $("fill").style.width = frames.length ? (100 * done / frames.length) + "%" : "0";
+}
+
+function render() {
+  if (!frames.length) return;
+  const f = frames[idx];
+  if (img.dataset.id !== f.id) { img.src = "frames/" + encodeURIComponent(f.id) + ".jpg"; img.dataset.id = f.id; }
+  const l = labels[f.id];
+  if (l && l.state === "ball") {
+    mark.hidden = false;
+    mark.style.left = (l.x * 100) + "%"; mark.style.top = (l.y * 100) + "%";
+  } else mark.hidden = true;
+  $("state").textContent = l ? LABELS[l.state] : "Sem marcação";
+  progress();
+  const n = frames[idx + 1];
+  if (n) { const p = new Image(); p.src = "frames/" + encodeURIComponent(n.id) + ".jpg"; }
+}
+
+async function save(id, data) {
+  labels[id] = data; render();
+  if (!coll) { msg("Sem conexão com o banco: marcação não salva."); return; }
+  busy = true;
+  try { await (data ? coll.doc(id).set(data) : coll.doc(id).delete()); msg("Salvo"); }
+  catch (e) { msg("Erro ao salvar. Tente de novo."); }
+  busy = false;
+}
+
+function go(d) { idx = Math.max(0, Math.min(frames.length - 1, idx + d)); render(); }
+function nextTodo() {
+  for (let k = 1; k <= frames.length; k++) {
+    const j = (idx + k) % frames.length;
+    if (!labels[frames[j].id]) { idx = j; render(); return; }
+  }
+  msg("Todos os frames estão marcados.");
+}
+
+function rel(e) {
+  const r = img.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height, r };
+}
+
+stage.addEventListener("click", e => {
+  if (!frames.length) return;
+  const p = rel(e);
+  if (p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1) return;
+  const f = frames[idx];
+  save(f.id, { state: "ball", x: +p.x.toFixed(5), y: +p.y.toFixed(5), video: f.video, frame: f.frame, at: Date.now() });
+  setTimeout(() => go(1), 180);
+});
+
+stage.addEventListener("mousemove", e => {
+  if (!img.naturalWidth) return;
+  const p = rel(e), Z = 6, S = loupe.width / Z;
+  const sx = p.x * img.naturalWidth - S / 2, sy = p.y * img.naturalHeight - S / 2;
+  loupe.style.display = "block";
+  // move the loupe to the other side when the cursor is under it
+  loupe.style.left = p.x > 0.7 && p.y < 0.45 ? "10px" : "auto";
+  loupe.style.right = p.x > 0.7 && p.y < 0.45 ? "auto" : "10px";
+  lctx.imageSmoothingEnabled = false;
+  lctx.fillStyle = "#000"; lctx.fillRect(0, 0, loupe.width, loupe.height);
+  lctx.drawImage(img, sx, sy, S, S, 0, 0, loupe.width, loupe.height);
+  lctx.strokeStyle = "#d8f03a"; lctx.lineWidth = 1;
+  lctx.beginPath(); lctx.moveTo(loupe.width / 2, 0); lctx.lineTo(loupe.width / 2, loupe.height);
+  lctx.moveTo(0, loupe.height / 2); lctx.lineTo(loupe.width, loupe.height / 2); lctx.stroke();
+});
+stage.addEventListener("mouseleave", () => { loupe.style.display = "none"; });
+
+function call(state) {
+  const f = frames[idx]; if (!f) return;
+  save(f.id, { state, video: f.video, frame: f.frame, at: Date.now() });
+  setTimeout(() => go(1), 120);
+}
+$("none").onclick = () => call("none");
+$("unsure").onclick = () => call("unsure");
+$("clear").onclick = () => { const f = frames[idx]; if (f) save(f.id, null); };
+$("prev").onclick = () => go(-1);
+$("next").onclick = () => go(1);
+$("todo").onclick = nextTodo;
+document.addEventListener("keydown", e => {
+  if (e.target.tagName === "INPUT") return;
+  const k = e.key.toLowerCase();
+  if (k === "arrowright") go(1); else if (k === "arrowleft") go(-1);
+  else if (k === "n") call("none"); else if (k === "u") call("unsure");
+  else if (k === "z") $("clear").click(); else return;
+  e.preventDefault();
+});
+
+(async () => {
+  try {
+    const r = await fetch("manifest.json");
+    frames = (await r.json()).frames;
+  } catch (e) { $("count").textContent = "Não consegui carregar a lista de frames."; return; }
+  render();
+  const timer = setTimeout(() => msg("O banco de marcações não respondeu. Recarregue a página."), 10000);
+  db = await claude.use("db");
+  if (!db) { clearTimeout(timer); msg("Entre na sua conta para salvar as marcações."); return; }
+  coll = db.collection("labels");
+  let first = true;
+  coll.onSnapshot(snap => {
+    clearTimeout(timer);
+    const next = {};
+    snap.docs.forEach(d => { next[d.id] = d.data(); });
+    labels = next;
+    if (first) { first = false; const j = frames.findIndex(f => !labels[f.id]); if (j >= 0) idx = j; }
+    render();
+  }, () => { clearTimeout(timer); msg("Erro ao ler as marcações."); });
+})();
+}
+</script>
+</body>
+</html>

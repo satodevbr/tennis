@@ -1,0 +1,96 @@
+"""Train BallNet on .npz samples (CPU works for a smoke test; use a GPU, e.g. Colab, for real runs).
+
+python ballnet/train.py DATA_DIR --epochs 60 --out ballnet.pt
+"""
+import argparse, glob, os, random
+import numpy as np
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader, Dataset
+
+from model import BallNet
+
+SIGMA = 2.5
+
+
+class Samples(Dataset):
+    def __init__(self, files, aug):
+        self.files, self.aug = files, aug
+
+    def __len__(self):
+        return len(self.files)
+
+    def __getitem__(self, i):
+        d = np.load(self.files[i])
+        fr = d["frames"].astype(np.float32) / 255.0      # 3,H,W,3
+        xy = d["xy"].copy()
+        H, W = fr.shape[1:3]
+        if self.aug:
+            if random.random() < 0.5:                    # horizontal flip
+                fr = fr[:, :, ::-1]
+                if xy[0] >= 0: xy[0] = W - 1 - xy[0]
+            g = random.uniform(0.7, 1.3); b = random.uniform(-0.1, 0.1)
+            fr = np.clip(fr * g + b, 0, 1)
+        x = torch.from_numpy(np.ascontiguousarray(fr.transpose(0, 3, 1, 2).reshape(-1, H, W)))
+        yy, xx = np.mgrid[0:H, 0:W]
+        hm = np.zeros((H, W), np.float32) if xy[0] < 0 else \
+            np.exp(-((xx - xy[0]) ** 2 + (yy - xy[1]) ** 2) / (2 * SIGMA ** 2)).astype(np.float32)
+        return x, torch.from_numpy(hm)[None], torch.from_numpy(xy)
+
+
+def focal_bce(logits, target, alpha=0.95, gamma=2.0):
+    p = torch.sigmoid(logits)
+    ce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+    w = alpha * target * (1 - p) ** gamma + (1 - alpha) * (1 - target) * p ** gamma
+    return (w * ce).sum() / max(1.0, target.sum().item())
+
+
+def evaluate(model, dl, dev, thr=0.5, tol=4.0):
+    model.eval(); tp = fp = fn = tn = 0
+    with torch.no_grad():
+        for x, _, xy in dl:
+            p = torch.sigmoid(model(x.to(dev)))[:, 0].cpu().numpy()
+            for k in range(len(p)):
+                m = p[k].max(); yx = np.unravel_index(p[k].argmax(), p[k].shape)
+                has = xy[k, 0].item() >= 0
+                if m < thr:
+                    fn += has; tn += not has
+                elif has and np.hypot(yx[1] - xy[k, 0].item(), yx[0] - xy[k, 1].item()) <= tol:
+                    tp += 1
+                else:
+                    fp += 1; fn += has
+    prec = tp / max(1, tp + fp); rec = tp / max(1, tp + fn)
+    return dict(precision=round(prec, 3), recall=round(rec, 3), tp=tp, fp=fp, fn=fn, tn=tn)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("data"); ap.add_argument("--epochs", type=int, default=60)
+    ap.add_argument("--bs", type=int, default=16); ap.add_argument("--lr", type=float, default=2e-3)
+    ap.add_argument("--out", default="ballnet.pt"); ap.add_argument("--val", type=float, default=0.15)
+    a = ap.parse_args()
+    files = sorted(glob.glob(os.path.join(a.data, "*.npz")))
+    random.Random(0).shuffle(files)
+    nv = max(1, int(len(files) * a.val))
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    tr = DataLoader(Samples(files[nv:], True), a.bs, shuffle=True, num_workers=2, drop_last=True)
+    va = DataLoader(Samples(files[:nv], False), a.bs, num_workers=2)
+    model = BallNet().to(dev)
+    opt = torch.optim.AdamW(model.parameters(), a.lr, weight_decay=1e-4)
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * max(1, len(tr)))
+    best = -1
+    for ep in range(a.epochs):
+        model.train(); tot = 0
+        for x, hm, _ in tr:
+            loss = focal_bce(model(x.to(dev)), hm.to(dev))
+            opt.zero_grad(); loss.backward(); opt.step(); sched.step(); tot += loss.item()
+        m = evaluate(model, va, dev)
+        f1 = 2 * m["precision"] * m["recall"] / max(1e-6, m["precision"] + m["recall"])
+        print(f"epoch {ep + 1} loss {tot / max(1, len(tr)):.4f} val {m} f1 {f1:.3f}", flush=True)
+        if f1 > best:
+            best = f1; torch.save(model.state_dict(), a.out)
+    print("best f1", best)
+
+
+if __name__ == "__main__":
+    main()
