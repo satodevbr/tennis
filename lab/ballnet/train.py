@@ -13,6 +13,9 @@ from model import BallNet
 SIGMA = 2.5
 
 
+CROP = (256, 384)   # training patch (H, W); the net is fully convolutional
+
+
 class Samples(Dataset):
     def __init__(self, files, aug):
         self.files, self.aug = files, aug
@@ -26,6 +29,19 @@ class Samples(Dataset):
         xy = d["xy"].copy()
         H, W = fr.shape[1:3]
         if self.aug:
+            # random patch; 70% of ball samples keep the ball inside it
+            ch, cw = CROP
+            if xy[0] >= 0 and random.random() < 0.7:
+                y0 = int(np.clip(xy[1] - random.uniform(16, ch - 16), 0, H - ch))
+                x0 = int(np.clip(xy[0] - random.uniform(16, cw - 16), 0, W - cw))
+            else:
+                y0, x0 = random.randint(0, H - ch), random.randint(0, W - cw)
+            fr = fr[:, y0:y0 + ch, x0:x0 + cw]
+            if xy[0] >= 0:
+                xy = xy - np.array([x0, y0], np.float32)
+                if not (0 <= xy[0] < cw and 0 <= xy[1] < ch):
+                    xy = np.array([-1, -1], np.float32)
+            H, W = ch, cw
             if random.random() < 0.5:                    # horizontal flip
                 fr = fr[:, :, ::-1]
                 if xy[0] >= 0: xy[0] = W - 1 - xy[0]
@@ -73,8 +89,8 @@ def main():
     random.Random(0).shuffle(files)
     nv = max(1, int(len(files) * a.val))
     dev = "cuda" if torch.cuda.is_available() else "cpu"
-    tr = DataLoader(Samples(files[nv:], True), a.bs, shuffle=True, num_workers=2, drop_last=True)
-    va = DataLoader(Samples(files[:nv], False), a.bs, num_workers=2)
+    tr = DataLoader(Samples(files[nv:], True), a.bs, shuffle=True, num_workers=1, drop_last=True)
+    va = DataLoader(Samples(files[:nv], False), 1, num_workers=1)
     model = BallNet().to(dev)
     opt = torch.optim.AdamW(model.parameters(), a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * max(1, len(tr)))
@@ -84,6 +100,9 @@ def main():
         for x, hm, _ in tr:
             loss = focal_bce(model(x.to(dev)), hm.to(dev))
             opt.zero_grad(); loss.backward(); opt.step(); sched.step(); tot += loss.item()
+        if (ep + 1) % 5 and ep + 1 != a.epochs:
+            print(f"epoch {ep + 1} loss {tot / max(1, len(tr)):.4f}", flush=True)
+            continue
         m = evaluate(model, va, dev)
         f1 = 2 * m["precision"] * m["recall"] / max(1e-6, m["precision"] + m["recall"])
         print(f"epoch {ep + 1} loss {tot / max(1, len(tr)):.4f} val {m} f1 {f1:.3f}", flush=True)

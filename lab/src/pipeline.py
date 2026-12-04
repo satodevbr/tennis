@@ -176,13 +176,14 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
                         serve_events.append((i / fps, side))
                 last_boxes = [o.bbox + np.array([-15, -15, 15, 15]) for o in obs.values()]
                 t_pose += time.time() - t
-            buf.append(fr)
-            if len(buf) == 3 and not no_ball:
-                t = time.time()
-                cands = det.detect_candidates(i - 1, buf[0], buf[1], buf[2], exclude_boxes=last_boxes)
-                trk.update(i - 1, cands)
-                t_ball += time.time() - t
-                buf.pop(0)
+            if not no_ball:
+                buf.append(fr)
+                if len(buf) == 3:
+                    t = time.time()
+                    cands = det.detect_candidates(i - 1, buf[0], buf[1], buf[2], exclude_boxes=last_boxes)
+                    trk.update(i - 1, cands)
+                    t_ball += time.time() - t
+                    buf.pop(0)
             if debug_video:
                 if writer is None:
                     writer = cv2.VideoWriter(os.path.join(out_dir, "debug.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
