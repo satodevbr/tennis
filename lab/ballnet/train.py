@@ -49,19 +49,25 @@ class Samples(Dataset):
             fr = np.clip(fr * g + b, 0, 1)
         x = torch.from_numpy(np.ascontiguousarray(fr.transpose(0, 3, 1, 2).reshape(-1, H, W)))
         yy, xx = np.mgrid[0:H, 0:W]
-        hm = np.zeros((H, W), np.float32) if xy[0] < 0 else \
-            np.exp(-((xx - xy[0]) ** 2 + (yy - xy[1]) ** 2) / (2 * SIGMA ** 2)).astype(np.float32)
+        if xy[0] < 0:
+            hm = np.zeros((H, W), np.float32)
+        else:
+            cx, cy = int(round(xy[0])), int(round(xy[1]))
+            hm = np.exp(-((xx - cx) ** 2 + (yy - cy) ** 2) / (2 * SIGMA ** 2)).astype(np.float32)
+            hm[min(cy, H - 1), min(cx, W - 1)] = 1.0          # exact peak for the focal loss
         return x, torch.from_numpy(hm)[None], torch.from_numpy(xy)
 
 
-def focal_bce(logits, target, alpha=0.95, gamma=2.0):
-    p = torch.sigmoid(logits)
-    ce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
-    w = alpha * target * (1 - p) ** gamma + (1 - alpha) * (1 - target) * p ** gamma
-    return (w * ce).sum() / max(1.0, target.sum().item())
+def focal_bce(logits, target, alpha=2.0, beta=4.0):
+    """CenterNet penalty-reduced focal loss, normalized by the number of balls."""
+    p = torch.sigmoid(logits).clamp(1e-4, 1 - 1e-4)
+    pos = target.eq(1).float()
+    pos_loss = -torch.log(p) * (1 - p) ** alpha * pos
+    neg_loss = -torch.log(1 - p) * p ** alpha * (1 - target) ** beta * (1 - pos)
+    return (pos_loss.sum() + neg_loss.sum()) / max(1.0, pos.sum().item())
 
 
-def evaluate(model, dl, dev, thr=0.5, tol=4.0):
+def evaluate(model, dl, dev, thr=0.3, tol=4.0):
     model.eval(); tp = fp = fn = tn = 0
     with torch.no_grad():
         for x, _, xy in dl:
@@ -106,6 +112,7 @@ def main():
         m = evaluate(model, va, dev)
         f1 = 2 * m["precision"] * m["recall"] / max(1e-6, m["precision"] + m["recall"])
         print(f"epoch {ep + 1} loss {tot / max(1, len(tr)):.4f} val {m} f1 {f1:.3f}", flush=True)
+        torch.save(model.state_dict(), a.out.replace(".pt", "_last.pt"))
         if f1 > best:
             best = f1; torch.save(model.state_dict(), a.out)
     print("best f1", best)
