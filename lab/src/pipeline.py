@@ -40,10 +40,12 @@ def probe(path):
     return dict(width=w, height=h, fps=num / den, duration=float(j["format"]["duration"]))
 
 
-def frames(path, width, max_seconds=None):
-    info = probe(path)
+def frames(path, width, max_seconds=None, start=0.0, info=None):
+    info = info or probe(path)
     height = int(round(info["height"] * width / info["width"] / 2) * 2)
-    cmd = ["ffmpeg", "-v", "error"]
+    cmd = ["ffmpeg", "-v", "error", "-threads", "0"]
+    if start:
+        cmd += ["-ss", f"{start:.3f}"]
     cmd += ["-i", path]
     if max_seconds:
         cmd += ["-t", str(max_seconds)]
@@ -58,11 +60,11 @@ def frames(path, width, max_seconds=None):
     p.wait()
 
 
-def best_court(path, width, info, samples=5):
+def best_court(path, width, info, samples=5, t0=0.0, t1=None):
     fits = []
-    dur = min(info["duration"], 600)
+    t1 = min(info["duration"], t1 or info["duration"])
     for k in range(samples):
-        t = dur * (k + 0.5) / samples
+        t = t0 + (t1 - t0) * (k + 0.5) / samples
         raw = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(t), "-i", path, "-frames:v", "1",
                               "-vf", f"scale={width}:-2", "-f", "image2pipe", "-vcodec", "png", "-"],
                              capture_output=True).stdout
@@ -78,81 +80,124 @@ def best_court(path, width, info, samples=5):
     return fits[0][1], fits[0][2]
 
 
-def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=False):
+def cut_rallies(path, rallies, out_path, width):
+    """Seek to each point (fast keyframe seek, exact output start), encode the
+    clip, then concatenate without re-encoding."""
+    tmp = out_path + ".parts"
+    os.makedirs(tmp, exist_ok=True)
+    parts = []
+    for k, r in enumerate(rallies):
+        part = os.path.join(tmp, f"{k:04d}.mp4")
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{r.start:.3f}", "-i", path,
+                        "-t", f"{r.duration:.3f}", "-map", "0:v:0", "-map", "0:a:0?",
+                        "-vf", f"scale={width}:-2", "-c:v", "libx264", "-preset", "veryfast",
+                        "-crf", "23", "-c:a", "aac", part], check=False)
+        parts.append(part)
+    lst = os.path.join(tmp, "list.txt")
+    with open(lst, "w") as f:
+        f.writelines(f"file '{os.path.abspath(p)}'\n" for p in parts)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", lst,
+                    "-c", "copy", out_path], check=False)
+    for p in parts + [lst]:
+        os.remove(p)
+    os.rmdir(tmp)
+
+
+def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=False, full_scan=False, start=0.0):
     os.makedirs(out_dir, exist_ok=True)
     T = {}
     t0 = time.time()
     info = probe(path)
     fps = info["fps"]
-    duration = min(info["duration"], max_seconds or 1e9)
+    duration = min(info["duration"], start + (max_seconds or 1e9))
 
     # 1. audio impacts (cheap)
     t = time.time()
     audio = load_audio(path)
-    if audio is not None and max_seconds:
-        audio = audio[: int(max_seconds * 16000)]
     hit_t, hit_z = detect_hits(audio) if audio is not None else (np.zeros(0), np.zeros(0))
+    keep = (hit_t >= start) & (hit_t <= duration)
+    hit_t, hit_z = hit_t[keep], hit_z[keep]
     T["audio"] = time.time() - t
 
     # 2. court (once per video)
     t = time.time()
-    court, court_img = best_court(path, width, info)
+    court, court_img = best_court(path, width, info, t0=start, t1=duration)
     T["court"] = time.time() - t
     if court is None:
         raise SystemExit("court not found - camera framing/lighting check needed")
     cv2.imwrite(os.path.join(out_dir, "court.jpg"), draw_court(court_img, court))
 
-    # 3. frame pass: ball candidates every frame, pose every `pose_stride`
+    # 3. triage: audio says where play happens; only those windows get the
+    #    expensive per-frame work (pose + ball). Fallback: whole video.
+    if len(hit_t) and not full_scan:
+        coarse = segment(hit_t, None, fps, duration, [], pre=4.0, post=3.0, max_gap=6.0)
+        windows = [(max(start, r.start), r.end) for r in coarse]
+    else:
+        windows = [(start, duration)]
+    T["windows_seconds"] = sum(e - s for s, e in windows)
+
     pose = PoseEstimator()
     det = BallDetector(width)
     trk = BallTracker(width, fps)
     players = defaultdict(list)          # side -> [PlayerObs]
     serve_events = []
-    t_pose = t_ball = 0.0
-    buf = []
-    last_boxes = []
+    t_pose = t_ball = t_decode = 0.0
     writer = None
-    n = 0
-    for i, fr in enumerate(frames(path, width, max_seconds)):
-        n = i + 1
-        if i % pose_stride == 0:
+    n_total = int(round(duration * fps))
+    for (ws, we) in windows:
+        buf, last_boxes = [], []
+        f0 = int(round(ws * fps))
+        it = frames(path, width, we - ws, ws, info)
+        k = 0
+        while True:
             t = time.time()
-            kps, sc = pose(fr)
-            obs = assign_players(i, kps, sc, court)
-            for side, o in obs.items():
-                players[side].append(o)
-                if wrist_above_head(o):
-                    serve_events.append((i / fps, side))
-            last_boxes = [o.bbox + np.array([-15, -15, 15, 15]) for o in obs.values()]
-            t_pose += time.time() - t
-        buf.append(fr)
-        if len(buf) == 3:
-            t = time.time()
-            cands = det.detect_candidates(i - 1, buf[0], buf[1], buf[2], exclude_boxes=last_boxes)
-            trk.update(i - 1, cands)
-            t_ball += time.time() - t
-            buf.pop(0)
-        if debug_video:
-            if writer is None:
-                writer = cv2.VideoWriter(os.path.join(out_dir, "debug.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
-                                         fps, (fr.shape[1], fr.shape[0]))
-            vis = draw_court(fr, court)
-            for side, lst in players.items():
-                if lst and lst[-1].frame >= i - pose_stride:
-                    x1, y1, x2, y2 = lst[-1].bbox.astype(int)
-                    cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 128, 0), 2)
-                    cv2.putText(vis, side, (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 128, 0), 1)
-            for tr in trk.active:
-                if len(tr.pts) >= 3:
-                    for a, b in zip(tr.pts[-8:-1], tr.pts[-7:]):
-                        cv2.line(vis, tuple(a.xy.astype(int)), tuple(b.xy.astype(int)), (0, 255, 255), 2)
-            writer.write(vis)
+            fr = next(it, None)
+            t_decode += time.time() - t
+            if fr is None:
+                break
+            i = f0 + k
+            if k % pose_stride == 0:
+                t = time.time()
+                kps, sc = pose(fr)
+                obs = assign_players(i, kps, sc, court)
+                for side, o in obs.items():
+                    players[side].append(o)
+                    if wrist_above_head(o):
+                        serve_events.append((i / fps, side))
+                last_boxes = [o.bbox + np.array([-15, -15, 15, 15]) for o in obs.values()]
+                t_pose += time.time() - t
+            buf.append(fr)
+            if len(buf) == 3:
+                t = time.time()
+                cands = det.detect_candidates(i - 1, buf[0], buf[1], buf[2], exclude_boxes=last_boxes)
+                trk.update(i - 1, cands)
+                t_ball += time.time() - t
+                buf.pop(0)
+            if debug_video:
+                if writer is None:
+                    writer = cv2.VideoWriter(os.path.join(out_dir, "debug.mp4"), cv2.VideoWriter_fourcc(*"mp4v"),
+                                             fps, (fr.shape[1], fr.shape[0]))
+                vis = draw_court(fr, court)
+                cv2.putText(vis, f"{i / fps:7.2f}s", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (255, 255, 255), 2)
+                for side, lst in players.items():
+                    if lst and lst[-1].frame >= i - pose_stride:
+                        x1, y1, x2, y2 = lst[-1].bbox.astype(int)
+                        cv2.rectangle(vis, (x1, y1), (x2, y2), (255, 128, 0), 2)
+                        cv2.putText(vis, side, (x1, y1 - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 128, 0), 1)
+                for tr in trk.active:
+                    if len(tr.pts) >= 3:
+                        for pa, pb in zip(tr.pts[-8:-1], tr.pts[-7:]):
+                            cv2.line(vis, tuple(pa.xy.astype(int)), tuple(pb.xy.astype(int)), (0, 255, 255), 2)
+                writer.write(vis)
+            k += 1
     if writer:
         writer.release()
+    n = n_total
+    T["decode"] = t_decode
     T["pose"], T["ball"] = t_pose, t_ball
     tracks = trk.finish()
 
-    ball_active = np.zeros(n, bool)
+    ball_active = np.zeros(n + 1, bool)
     for tr in tracks:
         ball_active[tr.pts[0].frame: tr.pts[-1].frame + 1] = True
 
@@ -183,12 +228,7 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
     #    re-encode at analysis resolution for exact cuts in the PoC)
     t = time.time()
     if rallies:
-        cut_path = os.path.join(out_dir, "points_only.mp4")
-        sel = "+".join(f"between(t,{r.start:.2f},{r.end:.2f})" for r in rallies)
-        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", path,
-                        "-vf", f"select='{sel}',setpts=N/FRAME_RATE/TB,scale={width}:-2",
-                        "-af", f"aselect='{sel}',asetpts=N/SR/TB",
-                        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", cut_path], check=False)
+        cut_rallies(path, rallies, os.path.join(out_dir, "points_only.mp4"), width)
     T["cut"] = time.time() - t
     T["total"] = time.time() - t0
 
@@ -203,7 +243,7 @@ def run(path, out_dir, width=1280, pose_stride=2, max_seconds=None, debug_video=
         points_time_s=round(sum(r.duration for r in rallies), 1),
         movement=move,
         timing_s={k: round(v, 2) for k, v in T.items()},
-        speed_x_realtime=round(T["total"] / max(duration, 1e-6), 2),
+        speed_x_realtime=round(T["total"] / max(duration - start, 1e-6), 2),
     )
     with open(os.path.join(out_dir, "report.json"), "w") as f:
         json.dump(report, f, indent=2)
@@ -218,6 +258,8 @@ if __name__ == "__main__":
     ap.add_argument("--pose-stride", type=int, default=2)
     ap.add_argument("--max-seconds", type=float)
     ap.add_argument("--debug-video", action="store_true")
+    ap.add_argument("--start", type=float, default=0.0)
+    ap.add_argument("--full-scan", action="store_true", help="skip audio triage")
     a = ap.parse_args()
-    r = run(a.video, a.out, a.width, a.pose_stride, a.max_seconds, a.debug_video)
+    r = run(a.video, a.out, a.width, a.pose_stride, a.max_seconds, a.debug_video, a.full_scan, a.start)
     print(json.dumps({k: r[k] for k in ("rallies", "points_time_s", "movement", "timing_s", "speed_x_realtime")}, indent=1))
