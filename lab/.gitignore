@@ -5,3 +5,4 @@ data/*.mp4
 __pycache__/
 *.pt
 tools/labeler/frames/
+!models/*.pt
