@@ -262,12 +262,28 @@ def split_step(B, t0, lo=-1.6, hi=-0.35):
     i = win(B.t, t0, lo, hi)
     if len(i) < 8:
         return {}
-    la, ra = B.rel(L_AN)[i, 1], B.rel(R_AN)[i, 1]
+    # absolute image height of the feet (hip-relative would confuse knee bend with a jump);
+    # valid with a fixed camera, which is the app's setting
+    la = -B.k[i, L_AN, 1] / B.T[i]; ra = -B.k[i, R_AN, 1] / B.T[i]
     base = np.minimum(np.percentile(la, 20), np.percentile(ra, 20))
     both = np.minimum(la, ra) - base                       # both feet up at once
     j = int(np.argmax(both))
     h = both[j]
-    return dict(split_height=float(h), split_lead=float(t0 - B.t[i][j]), split_step=bool(h > 0.08))
+    return dict(split_height=float(h), split_lead=float(t0 - B.t[i][j]), split_step=bool(h > 0.12))
+
+
+def same_subject(B, t0, a=-1.0, b=0.5):
+    """Reject windows where the tracker jumped to another person: raw torso length or
+    hip position changing abruptly between consecutive frames."""
+    i = win(B.t, t0, a, b)
+    if len(i) < 5:
+        return False
+    sh = (B.k[i, L_SH] + B.k[i, R_SH]) / 2; hp = B.hip[i]
+    L = np.linalg.norm(sh - hp, axis=1)
+    if L.max() / max(L.min(), 1) > 1.6:
+        return False
+    jump = np.linalg.norm(np.diff(hp, axis=0), axis=1) / np.median(L)
+    return bool(jump.max() < 0.6)
 
 
 # ---------------------------------------------------------------- driver
@@ -287,7 +303,7 @@ def analyse(pose_npz, video, out_dir):
         if kind is None:
             continue
         m = metrics(B, s, kind, hand)
-        if m["quality"] < 0.7:
+        if m["quality"] < 0.7 or not same_subject(B, s["t"]):
             continue
         strokes.append(m)
     os.makedirs(out_dir, exist_ok=True)
