@@ -32,8 +32,10 @@ for v, i in info.items():
         if any(abs(f - g) < 30 for (vv, g) in taken if vv == os.path.basename(v)):
             continue
         taken.add((os.path.basename(v), f)); items.append((v, f))
-TOP, OUT_W = 0.25, 1600
-man = dict(crop_top_frac=TOP, out_width=OUT_W, videos={os.path.basename(v): i for v, i in info.items()}, frames=[])
+TOP, OUT_W = float(os.environ.get("CROP_TOP", 0.25)), 1600
+# model input height for this crop (multiple of 16); 400 for the default 25% crop of 16:9
+MODEL_H = int(os.environ.get("MODEL_H", 400))
+man = dict(crop_top_frac=TOP, out_width=OUT_W, model_h=MODEL_H, videos={os.path.basename(v): i for v, i in info.items()}, frames=[])
 for v, f in sorted(items, key=lambda t: (t[0], t[1])):
     i = info[v]
     name = f"{os.path.splitext(os.path.basename(v))[0]}_{f:06d}.jpg"

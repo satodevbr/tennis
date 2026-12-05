@@ -18,6 +18,7 @@ torch.set_num_threads(os.cpu_count())
 m = BallNet(); m.load_state_dict(torch.load(model, map_location="cpu")); m.eval()
 man = json.load(open(man_path))
 ct = man["crop_top_frac"]
+H = man.get("model_h", H)
 for i, f in enumerate(man["frames"]):
     v = man["videos"][f["video"]]
     fr = grab(os.path.join(vdir, f["video"]), f["frame"] - 2, 3, v["fps"], ct, W, H)

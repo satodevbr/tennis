@@ -30,6 +30,7 @@ def main():
     ap.add_argument("--h", type=int, default=400); ap.add_argument("--w", type=int, default=960)
     a = ap.parse_args()
     labels = json.load(open(a.labels)); man = json.load(open(a.manifest))
+    a.h = man.get("model_h", a.h)          # full-frame batches use a taller input (e.g. 544)
     os.makedirs(a.out, exist_ok=True)
     kept = 0
     for fid, l in labels.items():
