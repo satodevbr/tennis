@@ -90,6 +90,7 @@ def main():
     ap.add_argument("data"); ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--bs", type=int, default=16); ap.add_argument("--lr", type=float, default=2e-3)
     ap.add_argument("--out", default="ballnet.pt"); ap.add_argument("--val", type=float, default=0.15)
+    ap.add_argument("--init", help="warm-start from a checkpoint")
     a = ap.parse_args()
     files = sorted(glob.glob(os.path.join(a.data, "*.npz")))
     random.Random(0).shuffle(files)
@@ -98,6 +99,8 @@ def main():
     tr = DataLoader(Samples(files[nv:], True), a.bs, shuffle=True, num_workers=1, drop_last=True)
     va = DataLoader(Samples(files[:nv], False), 1, num_workers=1)
     model = BallNet().to(dev)
+    if a.init:
+        model.load_state_dict(torch.load(a.init, map_location=dev))
     opt = torch.optim.AdamW(model.parameters(), a.lr, weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, a.lr, total_steps=a.epochs * max(1, len(tr)))
     best = -1
